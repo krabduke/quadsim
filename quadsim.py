@@ -52,12 +52,25 @@ class Airframe:
     max_thrust_per_motor: float = 9.5  # N
     motor_time_constant: float = 0.025  # s, thrust step to 63%
     torque_to_thrust: float = 0.016    # m, yaw torque per newton of thrust
+    battery_sag: float = 0.0           # fraction of max thrust lost at full throttle
 
     def __post_init__(self) -> None:
         if any(i <= 0 for i in self.inertia):
             raise ValueError("inertia must be positive on every axis")
         if self.motor_time_constant <= 0:
             raise ValueError("motor time constant must be positive")
+        if not 0.0 <= self.battery_sag < 1.0:
+            raise ValueError("battery sag must be in [0, 1)")
+
+    def pack_scale(self, mean_command: float) -> float:
+        """Available thrust relative to a fresh pack, given how hard it is working.
+
+        A pack sags under load, so the harder the motors run the less headroom
+        is left. It is why a tune that feels crisp on a fresh battery feels soft
+        and starts oscillating as the pack drains, and why that shows up exactly
+        when the mixer is already close to clamping.
+        """
+        return 1.0 - self.battery_sag * max(0.0, min(1.0, mean_command))
 
 
 @dataclass
@@ -185,11 +198,16 @@ def is_saturated(throttle: float, demands: tuple[float, float, float]) -> bool:
     return any(value < 0.0 or value > 1.0 for value in raw)
 
 
-def torques(thrusts: tuple[float, ...], frame: Airframe) -> tuple[float, float, float]:
-    """Body torques produced by four motor thrusts, in newton metres."""
+def torques(thrusts: tuple[float, ...], frame: Airframe,
+            pack_factor: float = 1.0) -> tuple[float, float, float]:
+    """Body torques produced by four motor thrusts, in newton metres.
+
+    `pack_factor` scales the thrust the pack can actually supply, which is 1.0
+    on a fresh battery and falls as the motors load it.
+    """
     roll = pitch = yaw = 0.0
     for thrust, (r, p, y) in zip(thrusts, MIXER):
-        force = thrust * frame.max_thrust_per_motor
+        force = thrust * frame.max_thrust_per_motor * pack_factor
         roll += r * force * frame.arm_length
         pitch += p * force * frame.arm_length
         yaw += y * force * frame.torque_to_thrust
@@ -292,7 +310,8 @@ class Simulator:
             for current, target in zip(self.state.motor_thrusts, commands)
         )
 
-        torque = torques(thrusts, self.frame)
+        torque = torques(thrusts, self.frame,
+                         self.frame.pack_scale(sum(commands) / len(commands)))
         torque = tuple(t + d for t, d in zip(torque, disturbance))
         accel = angular_acceleration(self.state.rates, torque, self.frame)
 

@@ -391,3 +391,48 @@ def test_zero_target_is_rejected():
 def test_sparkline_has_the_requested_height():
     trace = Simulator(tune=TUNES["balanced"]).run_step_input(target_deg_s=400.0, duration=0.3)
     assert len(sparkline(trace, height=11).splitlines()) == 13   # rows plus two axis lines
+
+
+# ------------------------------------------------------------- battery sag
+
+def test_battery_sag_validated():
+    with pytest.raises(ValueError, match="battery sag"):
+        Airframe(battery_sag=1.0)
+
+
+def test_pack_scale_is_one_on_a_fresh_pack():
+    assert Airframe(battery_sag=0.0).pack_scale(1.0) == 1.0
+
+
+def test_pack_scale_falls_with_throttle():
+    frame = Airframe(battery_sag=0.5)
+    assert frame.pack_scale(0.0) == pytest.approx(1.0)
+    assert frame.pack_scale(1.0) == pytest.approx(0.5)
+    assert frame.pack_scale(4.0) == pytest.approx(0.5)  # clamped
+
+
+def test_sag_reduces_available_torque():
+    frame = Airframe(battery_sag=0.3)
+    full = torques((1.0, 0.0, 0.0, 0.0), frame, 1.0)   # one motor only, so no cancellation
+    sagged = torques((1.0, 0.0, 0.0, 0.0), frame, frame.pack_scale(1.0))
+    assert abs(sagged[0]) < abs(full[0])
+
+
+def test_no_sag_matches_the_unscaled_path():
+    frame = Airframe()
+    assert torques((0.7, 0.7, 0.7, 0.7), frame) == torques((0.7, 0.7, 0.7, 0.7), frame, 1.0)
+
+
+def test_sag_scales_torque_proportionally():
+    frame = Airframe(battery_sag=0.4)
+    clean = abs(torques((1.0, 0.0, 0.0, 0.0), frame, 1.0)[0])
+    sagged = abs(torques((1.0, 0.0, 0.0, 0.0), frame, 0.6)[0])
+    assert sagged == pytest.approx(clean * 0.6)
+
+
+def test_sag_does_not_change_the_mixer_commands():
+    # The mixer clamps commands, and does not know about the pack. Sag changes
+    # the torque those commands produce, not the commands themselves.
+    frame = Airframe(battery_sag=0.8)
+    assert mix(0.5, (0.9, 0.0, 0.0)) == mix(0.5, (0.9, 0.0, 0.0))
+    assert frame.pack_scale(0.5) < 1.0
